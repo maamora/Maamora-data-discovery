@@ -14,6 +14,7 @@ meant as a starting point a human edits before sending, per the project's
 ground rules ("drafts only, a human always sends").
 """
 import csv
+import hashlib
 import os
 import re
 
@@ -22,10 +23,16 @@ from db import connect, init_schema
 OUT_DIR = os.path.join("data", "ranked")
 
 
-def slugify(text):
+def slugify(text, max_length=120):
     text = (text or "uncategorized").strip().lower()
     text = re.sub(r"[^a-z0-9]+", "-", text).strip("-")
-    return text or "uncategorized"
+    slug = text or "uncategorized"
+    if len(slug) <= max_length:
+        return slug
+
+    digest = hashlib.sha1(slug.encode("utf-8")).hexdigest()[:8]
+    head = slug[:max_length - 9].rstrip("-")
+    return f"{head}-{digest}"
 
 
 def draft_outreach(row):
