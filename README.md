@@ -262,39 +262,77 @@ This project is yours to own. Read the FastAPI / SQLAlchemy / Celery docs — th
 
 # Abdelhamid's edit
 
-The section above describes the originally planned FastAPI/Postgres/Celery service. What actually shipped is a much smaller Python pipeline that produces the same deliverable (a ranked CSV a human can act on) without the service layer. Everything below reflects the code that's actually in this repo.
+The section above describes the originally planned FastAPI/Postgres/Celery service. What actually shipped is a Python pipeline of small scripts writing to a dockerized Postgres — no FastAPI, no Celery, no HTTP API. The full brief with the current DB schema, per-source notes and remaining tasks lives in [`docs/context.md`](docs/context.md). What's below is enough to get a new dev running it.
 
-## What it does
+## Sources and pipeline
+
+Two active sources; a third (europages.fr) was rejected because its `robots.txt` blocks generic bots (`Disallow: /`).
+
+| Source | robots.txt | Notes |
+|---|---|---|
+| b2bmap.com | permissive | ~60 Morocco suppliers, list + 22 category pages (7 genuinely empty) |
+| kerix.net | permissive | 30k+ profiles, enumerated via the site's official sitemap |
 
 ```
-  Collect        ─▶     Enrich          ─▶     Rank
- (B2BMap)              (Google Maps)           (sort + split by category)
- raw_suppliers.csv     enriched_suppliers.csv  ranked/<category>.csv
+lint-and-test
+     ▼
+collect          collect.py (B2BMap) + kerix_collect.py + price_signal.py
+     ▼
+contact-info     contact_info_collect.py  (B2BMap /contact-info only)
+     ▼
+enrich           enrich.py  (Google Maps via headless Chromium / Playwright)
+     ▼
+finalize         dedup.py + rank.py + export.py
+                            ▼
+                    data/ranked/*.csv  (deliverable)
 ```
 
-- **`collect.py`** — scrapes [B2BMap Morocco](https://b2bmap.com/morocco/companies) with `requests` + BeautifulSoup, ~20 suppliers per page. Writes `data/raw_suppliers.csv`.
-- **`enrich.py`** — for each supplier, searches Google Maps with headless Chromium (Playwright) and back-fills `website`, `contact` (phone), and `score` (star rating) from the first place-panel result. Writes `data/enriched_suppliers.csv`.
-- **`rank.py`** — sorts by `score` descending and splits into `data/ranked/all.csv` plus one file per category.
-- **`run_all.py`** — orchestrator: runs the three stages in order.
+- **`collect.py`** — B2BMap: general listing + 22 category pages, `requests` + BeautifulSoup. Idempotent via `ON CONFLICT (b2bmap_url) DO NOTHING`.
+- **`kerix_collect.py`** — Kerix, sitemap-driven. `resume=True` default skips already-scraped URLs. `limit=1950` locally, `limit=150` in CI.
+- **`price_signal.py`** — fills `price_signal` (low/mid/high). Primary rule uses Kerix's real turnover; keyword heuristic as fallback. Heuristic, not real pricing.
+- **`contact_info_collect.py`** — GET `<b2bmap_url>/contact-info`, layout-agnostic label parser. Filters B2BMap's anon-user masks (phone/whatsapp end in `xxxxx`, email = `*`) so garbage never lands in the DB.
+- **`enrich.py`** — searches Google Maps for `"{name} {location}"`, back-fills `score`, `website`, `contact` (phone). `resume=True` default; per-row try/except so one CAPTCHA doesn't kill the run. `review_count` was tried and abandoned — confirmed absent from the DOM at scrape time on high-review listings (Marjane).
+- **`dedup.py`** — marks cross-source duplicates (same real company on b2bmap.com AND kerix.net) via `suppliers.duplicate_of_id`. Non-destructive: rows stay, `export.py` excludes them. Rule = normalized-name exact match cross-source; fuzzy matches (≥0.88) printed for manual review only.
+- **`rank.py`** — ensures the `ranked_suppliers` view exists and prints a top-10 + top-3-per-category summary.
+- **`export.py`** — writes `data/ranked/all.csv` + one CSV per category, with a drafted French outreach message per supplier (the Definition-of-Done deliverable from the original brief).
+- **`run_all.py`** — orchestrator for local `docker compose up` runs. In CI each stage is its own job.
+- **`email_enrich.py`** — standalone (not in `run_all.py`): visits each supplier's `website` for an email. Slow (up to 7 requests/supplier), run by hand when needed.
 
-The 8-column schema (`name`, `category`, `location`, `website`, `contact`, `price_signal`, `source`, `score`) is set in Stage 1 and never widened — later stages only fill in blanks.
+## Storage (Postgres 16, dockerized)
+
+- **`suppliers`** — main table. `id`, `name`, `category`, `location`, `website`, `contact`, `price_signal`, `source`, `score`, `b2bmap_url` (UNIQUE), `description`, `external_url` (UNIQUE), `duplicate_of_id` (FK → suppliers.id).
+- **`contacts`** — one row per supplier, FK `supplier_id` (UNIQUE, `ON DELETE CASCADE`). Fields: `contact_person`, `phone`, `whatsapp`, `email`, `address`, `zip_code`, `state`, `city`, `country`.
+- **`ranked_suppliers`** — view, `suppliers LEFT JOIN contacts`, ordered by `score` DESC NULLS LAST.
+
+Migrations in `db.py` are `ADD COLUMN IF NOT EXISTS` / `DROP COLUMN IF EXISTS` — safe to re-apply. The view is dropped and recreated on each `init_schema()` because Postgres refuses `CREATE OR REPLACE VIEW` when a column is removed.
 
 ## How to run
 
-```bash
-pip install -r requirements.txt
-python -m playwright install chromium   # one-time, for Stage 2
+**Fully dockerized (recommended):**
 
-python run_all.py                       # end-to-end
-# or run individual stages:
-python collect.py
-python enrich.py
-python rank.py
+```bash
+docker compose up --build
 ```
 
-Output lands in `data/`. The final ranked CSVs are `data/ranked/all.csv` and `data/ranked/<category>.csv`.
+Postgres 16 comes up first, the app container waits for it to be healthy, runs `run_all.py`, and exits. DB data persists in the `pgdata` volume.
 
-Google Maps enrichment takes ~3 seconds per row (deliberate delay) so the full 55-supplier run is ~3 minutes.
+**Local against a running Postgres:**
+
+```bash
+pip install -r requirements.txt
+python -m playwright install chromium
+export DATABASE_URL=postgresql://postgres:postgres@localhost:5432/suppliers
+python run_all.py
+# or stage by stage:
+python collect.py
+python kerix_collect.py
+python price_signal.py
+python contact_info_collect.py
+python enrich.py
+python dedup.py
+python rank.py
+python export.py
+```
 
 ## Tests
 
@@ -302,33 +340,51 @@ Google Maps enrichment takes ~3 seconds per row (deliberate delay) so the full 5
 pytest -q
 ```
 
-Tests under `tests/` cover the pure logic — `collect.parse()` on synthetic HTML, `rank.slug()` and `rank.sort_key()`. Playwright-driven scraping is not unit-tested since it needs a live browser.
+`tests/test_collect.py` and `tests/test_contact_info_collect.py` cover the pure parsers (schema, layout-agnostic label parsing, mask filtering, HTTP-error paths). Playwright and DB code are exercised by the CI `enrich` job (real browser, real Postgres service).
 
-## Continuous integration
+## Continuous integration — DAG, one job per stage
 
-`.github/workflows/ci.yml` runs on every push to `master` and every pull request, in two jobs:
+`.github/workflows/ci.yml` used to run the whole pipeline in a single job with a 20-min ceiling, which timed out on enrich almost every run. It's now split into a serialized DAG so each stage has its own timeout budget:
 
-- **`lint-and-test`** — installs deps, runs `flake8` on the pipeline scripts, runs `pytest`.
-- **`pipeline`** — depends on lint-and-test passing, 20-minute timeout. Installs Chromium, runs `python run_all.py` end-to-end (real B2BMap + Google Maps requests), then uploads the whole `data/` folder as a `pipeline-output` artifact you can download from the workflow run.
+| Job | Depends on | Timeout | Runs |
+|---|---|---|---|
+| `lint-and-test` | — | default | flake8 + pytest |
+| `collect` | lint-and-test | 60 min | b2bmap + kerix (`KERIX_CI_LIMIT=150`) + price_signal |
+| `contact-info` | collect | 20 min | contact_info_collect |
+| `enrich` | contact-info | 120 min | Playwright + enrich.py |
+| `finalize` | enrich | 15 min | dedup + rank + export |
 
-The pipeline job hits real websites on every push, so it's slow and will break the day either site changes its HTML. Google Maps may serve CAPTCHAs to GitHub-runner IPs — if enrichment starts returning empty scores, that's the first thing to check.
+Each job has its own postgres:16-alpine service; DB state is chained between jobs via `pg_dump` on an uploaded artifact that the next job restores with `psql -f`. Every job dumps `if: always()` so a partial state is downloadable even after a failure. Final artifact = `pipeline-output` (`suppliers-final.sql` + `data/`).
+
+The pipeline hits real websites, so it's slow and can break when a site changes its HTML. Google Maps sometimes serves CAPTCHAs to GitHub-runner IPs — if enrichment returns empty scores, that's the first thing to check.
 
 ## Repo layout
 
 ```
-collect.py        Stage 1 — B2BMap scraper
-enrich.py         Stage 2 — Google Maps enrichment
-rank.py           Stage 3 — sort + split by category
-run_all.py        Orchestrator
+collect.py                B2BMap scraper (list + 22 categories)
+kerix_collect.py          Kerix scraper (sitemap-driven)
+contact_info_collect.py   B2BMap /contact-info scraper
+enrich.py                 Google Maps enrichment (Playwright)
+price_signal.py           Fills price_signal (heuristic)
+dedup.py                  Cross-source duplicate marker
+rank.py                   Prints top-N summary from ranked_suppliers view
+export.py                 Writes data/ranked/*.csv + outreach draft
+email_enrich.py           Standalone email hunter (not in run_all)
+run_all.py                Local orchestrator
+db.py                     Postgres schema + connection
+
+Dockerfile                Playwright + Python image
+docker-compose.yml        db + app services
 requirements.txt
-tests/            pytest suite
-docs/context.md   Full project brief
-data/             Generated CSVs (gitignored)
-.github/workflows/ci.yml
+
+tests/                    pytest suite (parsers only)
+docs/context.md           Full project brief (current state)
+.github/workflows/ci.yml  DAG CI: lint → collect → contact-info → enrich → finalize
 ```
 
 ## Ground rules (what's actually enforced)
 
-- Public data only — respect each site's `robots.txt` and terms of use.
-- Politeness delays: 2s between B2BMap pages, 3s between Google Maps lookups.
-- The tool drafts nothing and sends nothing — a human reviews `data/ranked/*.csv` and reaches out manually.
+- Public data only — `robots.txt` checked before every new source (Europages rejected on this basis).
+- Politeness delays: 1–2 s (B2BMap contact-info), 2 s (B2BMap listing), 2.5–4.5 s (Google Maps), all randomized where it matters. A fixed delay at volume is easy to fingerprint.
+- The tool drafts outreach; a human sends. Never automated.
+- Non-destructive dedup: duplicates are flagged, not deleted, so the encadrant can review the rule.
