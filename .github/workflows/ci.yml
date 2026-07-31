@@ -5,6 +5,41 @@ on:
     branches: [master]
   pull_request:
 
+# The pipeline is split into one job per stage so no single job hits the
+# 20-min ceiling and each stage's timeout can be sized to its real cost.
+#
+# DAG (all after lint-and-test):
+#
+#     lint-and-test
+#          │
+#          ▼
+#     collect (b2bmap + kerix + price_signal)     [60 min]
+#          │
+#          ▼
+#     contact-info                                [20 min]
+#          │
+#          ▼
+#     enrich   (Playwright, Google Maps, slow)    [120 min]
+#          │
+#          ▼
+#     finalize (dedup + rank + export)            [10 min]
+#
+# Stages are serialized (not fanned out) because contact-info and enrich
+# both mutate the same DB but on different tables; running them in parallel
+# would fork the DB state and there's no clean way to merge two divergent
+# pg_dumps back together. Serial keeps it simple.
+#
+# DB state is chained between jobs via pg_dump/psql on the built-in
+# postgres:16-alpine service container: each job dumps at the end, next
+# job downloads the artifact and psql-restores it into its own fresh service.
+
+env:
+  PY_VERSION: "3.12"
+  # Reduce Kerix volume for CI vs the 1950 used locally — a couple of
+  # hundred is enough to exercise the pipeline end-to-end without paying
+  # 30+ minutes of scrape time on every PR.
+  KERIX_CI_LIMIT: "150"
+
 jobs:
   lint-and-test:
     runs-on: ubuntu-latest
@@ -32,9 +67,59 @@ jobs:
           if [ $code -eq 5 ]; then exit 0; fi
           exit $code
 
-  pipeline:
-    runs-on: ubuntu-latest
+  collect:
     needs: lint-and-test
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: suppliers
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d suppliers"
+          --health-interval 3s
+          --health-timeout 3s
+          --health-retries 20
+    env:
+      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/suppliers
+      PGPASSWORD: postgres
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: collect (b2bmap)
+        run: python -c "import collect; collect.save(collect.scrape(pages=3, include_categories=True))"
+
+      - name: collect (kerix)
+        run: python -c "import kerix_collect; kerix_collect.save(kerix_collect.scrape(limit=int('${{ env.KERIX_CI_LIMIT }}')))"
+
+      - name: price_signal
+        run: python price_signal.py
+
+      - name: Dump DB
+        if: always()
+        run: pg_dump -h localhost -U postgres suppliers > suppliers.sql
+
+      - name: Upload DB snapshot
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: db-after-collect
+          path: suppliers.sql
+
+  contact-info:
+    needs: collect
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     services:
       postgres:
@@ -52,32 +137,146 @@ jobs:
           --health-retries 20
     env:
       DATABASE_URL: postgresql://postgres:postgres@localhost:5432/suppliers
+      PGPASSWORD: postgres
     steps:
       - uses: actions/checkout@v5
-
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
           cache: pip
+      - name: Install dependencies
+        run: pip install -r requirements.txt
 
+      - name: Restore previous DB snapshot
+        uses: actions/download-artifact@v4
+        with:
+          name: db-after-collect
+      - name: psql restore
+        run: psql -h localhost -U postgres -d suppliers -f suppliers.sql
+
+      - name: contact-info
+        run: python contact_info_collect.py
+
+      - name: Dump DB
+        if: always()
+        run: pg_dump -h localhost -U postgres suppliers > suppliers.sql
+
+      - name: Upload DB snapshot
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: db-after-contact-info
+          path: suppliers.sql
+
+  enrich:
+    needs: contact-info
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: suppliers
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d suppliers"
+          --health-interval 3s
+          --health-timeout 3s
+          --health-retries 20
+    env:
+      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/suppliers
+      PGPASSWORD: postgres
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
       - name: Install dependencies
         run: pip install -r requirements.txt
 
       - name: Install Chromium for Playwright
         run: python -m playwright install --with-deps chromium
 
-      - name: Run pipeline
-        run: python run_all.py
+      - name: Restore previous DB snapshot
+        uses: actions/download-artifact@v4
+        with:
+          name: db-after-contact-info
+      - name: psql restore
+        run: psql -h localhost -U postgres -d suppliers -f suppliers.sql
 
-      - name: Dump database
+      - name: enrich
+        run: python enrich.py
+
+      - name: Dump DB
         if: always()
-        env:
-          PGPASSWORD: postgres
         run: pg_dump -h localhost -U postgres suppliers > suppliers.sql
 
-      - name: Upload DB dump
+      - name: Upload DB snapshot
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: suppliers-db-dump
+          name: db-after-enrich
           path: suppliers.sql
+
+  finalize:
+    needs: enrich
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: suppliers
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d suppliers"
+          --health-interval 3s
+          --health-timeout 3s
+          --health-retries 20
+    env:
+      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/suppliers
+      PGPASSWORD: postgres
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Restore previous DB snapshot
+        uses: actions/download-artifact@v4
+        with:
+          name: db-after-enrich
+      - name: psql restore
+        run: psql -h localhost -U postgres -d suppliers -f suppliers.sql
+
+      - name: dedup
+        run: python dedup.py
+
+      - name: rank
+        run: python rank.py
+
+      - name: export
+        run: python export.py
+
+      - name: Dump final DB
+        if: always()
+        run: pg_dump -h localhost -U postgres suppliers > suppliers-final.sql
+
+      - name: Upload final DB dump + CSV export
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pipeline-output
+          path: |
+            suppliers-final.sql
+            data/
