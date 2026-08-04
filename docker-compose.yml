@@ -1,3 +1,23 @@
+# Profiles:
+#
+#   docker compose up
+#       db + app — one-shot pipeline run (run_all.py), then exits.
+#
+#   docker compose --profile airflow up
+#       db + airflow-db + airflow — orchestrated runs, UI on :8080 (admin/admin).
+#       `app` is not started; Airflow tasks call the same code.
+#
+#   docker compose --profile monitoring up
+#       db + grafana — dashboards on :3000 (admin/admin), datasource and the
+#       "Supplier Pipeline" dashboard auto-provisioned from ./grafana.
+#
+#   docker compose --profile airflow --profile monitoring up
+#       Everything: orchestration + monitoring against one shared database.
+#
+# All profiles share the `db` service (pipeline data). Airflow keeps its
+# metadata in a separate `airflow-db`, Grafana its state in a named volume,
+# so nothing mixes concerns with the supplier data.
+
 services:
   db:
     image: postgres:16-alpine
@@ -23,5 +43,80 @@ services:
     environment:
       DATABASE_URL: postgresql://postgres:postgres@db:5432/suppliers
 
+  # --- Airflow (opt-in via --profile airflow) ---
+  airflow-db:
+    image: postgres:16-alpine
+    profiles: ["airflow"]
+    environment:
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: airflow
+      POSTGRES_DB: airflow
+    volumes:
+      - airflow_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U airflow -d airflow"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  airflow:
+    build:
+      context: .
+      dockerfile: airflow/Dockerfile
+    profiles: ["airflow"]
+    depends_on:
+      db:
+        condition: service_healthy
+      airflow-db:
+        condition: service_healthy
+    environment:
+      # --- Airflow core ---
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "false"
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@airflow-db:5432/airflow
+      # --- Pipeline code — same DB as `app` above ---
+      DATABASE_URL: postgresql://postgres:postgres@db:5432/suppliers
+      # --- Initial admin (created on first boot by `standalone`) ---
+      _AIRFLOW_WWW_USER_USERNAME: admin
+      _AIRFLOW_WWW_USER_PASSWORD: admin
+    volumes:
+      - ./airflow/dags:/opt/airflow/dags
+      - ./airflow/logs:/opt/airflow/logs
+      - ./airflow/plugins:/opt/airflow/plugins
+    ports:
+      - "8080:8080"
+    # `airflow standalone` initializes the DB, creates the admin user (from
+    # the _AIRFLOW_WWW_USER_* env vars), then runs the scheduler + webserver
+    # in one process. Fine for this scale; swap for split services if
+    # promoting to production.
+    command: ["standalone"]
+
+  # --- Grafana (opt-in via --profile monitoring) ---
+  grafana:
+    image: grafana/grafana:11.3.0
+    profiles: ["monitoring"]
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      # No sign-up, no phone-home, no "get started" noise.
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_NEWS_NEWS_FEED_ENABLED: "false"
+      # Land straight on the pipeline dashboard instead of the empty home.
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/supplier-pipeline.json
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports:
+      - "3000:3000"
+
 volumes:
   pgdata:
+  airflow_pgdata:
+  grafana_data:

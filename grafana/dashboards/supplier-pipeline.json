@@ -1,0 +1,431 @@
+{
+  "uid": "supplier-pipeline",
+  "title": "Supplier Pipeline",
+  "description": "Coverage and composition of the scraped supplier database. Duplicate rows (duplicate_of_id set by dedup.py) are excluded everywhere except the duplicates tile.",
+  "tags": ["suppliers", "scraping", "data-quality"],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "editable": true,
+  "refresh": "5m",
+  "time": { "from": "now-6h", "to": "now" },
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Suppliers (deduplicated)",
+      "gridPos": { "h": 4, "w": 6, "x": 0, "y": 0 },
+      "datasource": { "type": "postgres", "uid": "suppliers-pg" },
+      "targets": [
+        {
+          "refId": "A",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT COUNT(*) AS value FROM suppliers WHERE duplicate_of_id IS NULL;"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "fixed", "fixedColor": "text" },
+          "unit": "short",
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "text", "value": null }] }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "colorMode": "none",
+        "graphMode": "none",
+        "textMode": "value",
+        "justifyMode": "center"
+      }
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "From b2bmap.com",
+      "gridPos": { "h": 4, "w": 6, "x": 6, "y": 0 },
+      "datasource": { "type": "postgres", "uid": "suppliers-pg" },
+      "targets": [
+        {
+          "refId": "A",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT COUNT(*) AS value FROM suppliers WHERE source = 'b2bmap.com' AND duplicate_of_id IS NULL;"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "fixed", "fixedColor": "#3987e5" },
+          "unit": "short",
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "#3987e5", "value": null }] }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value",
+        "justifyMode": "center"
+      }
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "From kerix.net",
+      "gridPos": { "h": 4, "w": 6, "x": 12, "y": 0 },
+      "datasource": { "type": "postgres", "uid": "suppliers-pg" },
+      "targets": [
+        {
+          "refId": "A",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT COUNT(*) AS value FROM suppliers WHERE source = 'kerix.net' AND duplicate_of_id IS NULL;"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "fixed", "fixedColor": "#d95926" },
+          "unit": "short",
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "#d95926", "value": null }] }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value",
+        "justifyMode": "center"
+      }
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Flagged as cross-source duplicates",
+      "description": "Rows where dedup.py set duplicate_of_id. Kept in the DB for review, excluded from the export.",
+      "gridPos": { "h": 4, "w": 6, "x": 18, "y": 0 },
+      "datasource": { "type": "postgres", "uid": "suppliers-pg" },
+      "targets": [
+        {
+          "refId": "A",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT COUNT(*) AS value FROM suppliers WHERE duplicate_of_id IS NOT NULL;"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "fixed", "fixedColor": "text" },
+          "unit": "short",
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "text", "value": null }] }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "colorMode": "none",
+        "graphMode": "none",
+        "textMode": "value",
+        "justifyMode": "center"
+      }
+    },
+
+    {
+      "id": 10,
+      "type": "gauge",
+      "title": "Website coverage",
+      "description": "Share of suppliers with a website. Filled by enrich.py from the Google Maps place panel.",
+      "gridPos": { "h": 6, "w": 6, "x": 0, "y": 4 },
+      "datasource": { "type": "postgres", "uid": "suppliers-pg" },
+      "targets": [
+        {
+          "refId": "A",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT ROUND(100.0 * COUNT(*) FILTER (WHERE website IS NOT NULL AND website <> '') / NULLIF(COUNT(*), 0), 1) AS value FROM suppliers WHERE duplicate_of_id IS NULL;"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "min": 0,
+          "max": 100,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "#d03b3b", "value": null },
+              { "color": "#fab219", "value": 40 },
+              { "color": "#0ca30c", "value": 70 }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "showThresholdLabels": false,
+        "showThresholdMarkers": true
+      }
+    },
+    {
+      "id": 11,
+      "type": "gauge",
+      "title": "Email coverage",
+      "description": "Share with an email in contacts. Kerix does not expose email; B2BMap masks it for anonymous users. email_enrich.py (manual) is the way to raise this.",
+      "gridPos": { "h": 6, "w": 6, "x": 6, "y": 4 },
+      "datasource": { "type": "postgres", "uid": "suppliers-pg" },
+      "targets": [
+        {
+          "refId": "A",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT ROUND(100.0 * COUNT(*) FILTER (WHERE c.email IS NOT NULL AND c.email <> '') / NULLIF(COUNT(*), 0), 1) AS value FROM suppliers s LEFT JOIN contacts c ON c.supplier_id = s.id WHERE s.duplicate_of_id IS NULL;"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "min": 0,
+          "max": 100,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "#d03b3b", "value": null },
+              { "color": "#fab219", "value": 40 },
+              { "color": "#0ca30c", "value": 70 }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "showThresholdLabels": false,
+        "showThresholdMarkers": true
+      }
+    },
+    {
+      "id": 12,
+      "type": "gauge",
+      "title": "Phone coverage",
+      "description": "Share with a phone number, from either suppliers.contact (Google Maps) or contacts.phone (B2BMap, masked values already filtered out).",
+      "gridPos": { "h": 6, "w": 6, "x": 12, "y": 4 },
+      "datasource": { "type": "postgres", "uid": "suppliers-pg" },
+      "targets": [
+        {
+          "refId": "A",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT ROUND(100.0 * COUNT(*) FILTER (WHERE COALESCE(NULLIF(s.contact, ''), NULLIF(c.phone, '')) IS NOT NULL) / NULLIF(COUNT(*), 0), 1) AS value FROM suppliers s LEFT JOIN contacts c ON c.supplier_id = s.id WHERE s.duplicate_of_id IS NULL;"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "min": 0,
+          "max": 100,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "#d03b3b", "value": null },
+              { "color": "#fab219", "value": 40 },
+              { "color": "#0ca30c", "value": 70 }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "showThresholdLabels": false,
+        "showThresholdMarkers": true
+      }
+    },
+    {
+      "id": 13,
+      "type": "gauge",
+      "title": "Google Maps score coverage",
+      "description": "Share with a star rating. A low value here usually means enrich.py hit CAPTCHAs rather than that the businesses are unrated.",
+      "gridPos": { "h": 6, "w": 6, "x": 18, "y": 4 },
+      "datasource": { "type": "postgres", "uid": "suppliers-pg" },
+      "targets": [
+        {
+          "refId": "A",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT ROUND(100.0 * COUNT(*) FILTER (WHERE score IS NOT NULL AND score <> '') / NULLIF(COUNT(*), 0), 1) AS value FROM suppliers WHERE duplicate_of_id IS NULL;"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "min": 0,
+          "max": 100,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "#d03b3b", "value": null },
+              { "color": "#fab219", "value": 40 },
+              { "color": "#0ca30c", "value": 70 }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "showThresholdLabels": false,
+        "showThresholdMarkers": true
+      }
+    },
+
+    {
+      "id": 20,
+      "type": "bargauge",
+      "title": "Suppliers by category (top 15)",
+      "gridPos": { "h": 11, "w": 12, "x": 0, "y": 10 },
+      "datasource": { "type": "postgres", "uid": "suppliers-pg" },
+      "targets": [
+        {
+          "refId": "A",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT COALESCE(NULLIF(category, ''), 'Uncategorized') AS metric, COUNT(*) AS value FROM suppliers WHERE duplicate_of_id IS NULL GROUP BY 1 ORDER BY value DESC LIMIT 15;"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "fixed", "fixedColor": "#3987e5" },
+          "unit": "short",
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "#3987e5", "value": null }] }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": true },
+        "displayMode": "gradient",
+        "orientation": "horizontal",
+        "showUnfilled": true,
+        "valueMode": "text",
+        "minVizWidth": 8,
+        "minVizHeight": 12
+      }
+    },
+    {
+      "id": 21,
+      "type": "bargauge",
+      "title": "Google Maps rating distribution",
+      "description": "Suppliers bucketed by star rating. Only rows where enrich.py found a score.",
+      "gridPos": { "h": 11, "w": 12, "x": 12, "y": 10 },
+      "datasource": { "type": "postgres", "uid": "suppliers-pg" },
+      "targets": [
+        {
+          "refId": "A",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT bucket AS metric, COUNT(*) AS value FROM (SELECT CASE WHEN NULLIF(score, '')::float < 2 THEN 1 WHEN NULLIF(score, '')::float < 3 THEN 2 WHEN NULLIF(score, '')::float < 3.5 THEN 3 WHEN NULLIF(score, '')::float < 4 THEN 4 WHEN NULLIF(score, '')::float < 4.5 THEN 5 ELSE 6 END AS sort_key, CASE WHEN NULLIF(score, '')::float < 2 THEN 'under 2.0' WHEN NULLIF(score, '')::float < 3 THEN '2.0 - 2.9' WHEN NULLIF(score, '')::float < 3.5 THEN '3.0 - 3.4' WHEN NULLIF(score, '')::float < 4 THEN '3.5 - 3.9' WHEN NULLIF(score, '')::float < 4.5 THEN '4.0 - 4.4' ELSE '4.5 - 5.0' END AS bucket FROM suppliers WHERE duplicate_of_id IS NULL AND score IS NOT NULL AND score <> '') t GROUP BY bucket, sort_key ORDER BY sort_key;"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "fixed", "fixedColor": "#3987e5" },
+          "unit": "short",
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "#3987e5", "value": null }] }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": true },
+        "displayMode": "gradient",
+        "orientation": "horizontal",
+        "showUnfilled": true,
+        "valueMode": "text",
+        "minVizWidth": 8,
+        "minVizHeight": 12
+      }
+    },
+
+    {
+      "id": 30,
+      "type": "table",
+      "title": "Field coverage by source",
+      "description": "The same coverage numbers as the gauges above, split by source — this is where you see which source is responsible for a low overall rate.",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 21 },
+      "datasource": { "type": "postgres", "uid": "suppliers-pg" },
+      "targets": [
+        {
+          "refId": "A",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT s.source AS \"Source\", COUNT(*) AS \"Suppliers\", ROUND(100.0 * COUNT(*) FILTER (WHERE s.website IS NOT NULL AND s.website <> '') / NULLIF(COUNT(*), 0), 1) AS \"Website %\", ROUND(100.0 * COUNT(*) FILTER (WHERE COALESCE(NULLIF(s.contact, ''), NULLIF(c.phone, '')) IS NOT NULL) / NULLIF(COUNT(*), 0), 1) AS \"Phone %\", ROUND(100.0 * COUNT(*) FILTER (WHERE c.email IS NOT NULL AND c.email <> '') / NULLIF(COUNT(*), 0), 1) AS \"Email %\", ROUND(100.0 * COUNT(*) FILTER (WHERE s.score IS NOT NULL AND s.score <> '') / NULLIF(COUNT(*), 0), 1) AS \"Score %\", ROUND(100.0 * COUNT(*) FILTER (WHERE s.price_signal IS NOT NULL AND s.price_signal <> '') / NULLIF(COUNT(*), 0), 1) AS \"Price signal %\" FROM suppliers s LEFT JOIN contacts c ON c.supplier_id = s.id WHERE s.duplicate_of_id IS NULL GROUP BY s.source ORDER BY \"Suppliers\" DESC;"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "thresholds" },
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "text", "value": null }] },
+          "custom": { "align": "auto", "cellOptions": { "type": "auto" } }
+        },
+        "overrides": [
+          {
+            "matcher": { "id": "byRegexp", "options": ".* %" },
+            "properties": [
+              { "id": "unit", "value": "percent" },
+              {
+                "id": "custom.cellOptions",
+                "value": { "type": "color-text" }
+              },
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    { "color": "#d03b3b", "value": null },
+                    { "color": "#fab219", "value": 40 },
+                    { "color": "#0ca30c", "value": 70 }
+                  ]
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm",
+        "footer": { "show": false, "reducer": ["sum"], "fields": "" }
+      }
+    },
+    {
+      "id": 31,
+      "type": "table",
+      "title": "Top-rated suppliers",
+      "description": "Straight from the ranked_suppliers view — the same ordering export.py writes to data/ranked/all.csv.",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 21 },
+      "datasource": { "type": "postgres", "uid": "suppliers-pg" },
+      "targets": [
+        {
+          "refId": "A",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT name AS \"Name\", category AS \"Category\", location AS \"Location\", score AS \"Score\", price_signal AS \"Price\", source AS \"Source\" FROM ranked_suppliers WHERE duplicate_of_id IS NULL AND score IS NOT NULL AND score <> '' ORDER BY NULLIF(score, '')::float DESC NULLS LAST LIMIT 25;"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "thresholds" },
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "text", "value": null }] },
+          "custom": { "align": "auto", "cellOptions": { "type": "auto" } }
+        },
+        "overrides": []
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm",
+        "footer": { "show": false, "reducer": ["sum"], "fields": "" }
+      }
+    }
+  ]
+}

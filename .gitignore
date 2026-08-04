@@ -5,5 +5,11 @@ scripts/*.html
 *.md
 !README.md
 !docs/context.md
+!docs/CODE.md
 /.claude
 data/
+reports/
+
+# Airflow runtime state — DAGs and Dockerfile stay tracked (see !airflow/…).
+airflow/logs/
+airflow/plugins/

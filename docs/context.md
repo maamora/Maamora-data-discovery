@@ -1,7 +1,9 @@
 # Maamora Supplier Discovery — Contexte du projet
 
+> 📘 Pour la documentation **technique détaillée du code** (chaque module, chaque fonction, les pièges, le troubleshooting), voir [`CODE.md`](CODE.md). Ce fichier-ci couvre le contexte projet : sources, décisions, état des données, tâches restantes.
+
 **Équipe :** Adam (lead) & Abdelhamid
-**Statut :** Pipeline complet, 2 sources actives, dockerisé + CI en DAG
+**Statut :** Pipeline complet, 2 sources actives, dockerisé + CI en DAG + orchestration Airflow + monitoring Grafana
 **Dernière mise à jour :** 2026-07-31
 
 ---
@@ -109,12 +111,25 @@ Tout écrit dans **PostgreSQL** (docker). Le seul livrable-fichier est `data/ran
 
 ## 5. Docker & développement local
 
+Trois modes de lancement, choisir selon le besoin :
+
+**One-shot (par défaut)** — DB + app qui exécute `run_all.py` puis sort :
 ```bash
-docker compose up --build           # DB + app, chaîne complète
+docker compose up --build
 ```
 
-Ou local contre un Postgres existant :
+**Airflow orchestré** — DB + airflow-db + airflow (webserver+scheduler dans un seul container), UI sur http://localhost:8080 (admin / admin), le DAG `supplier_pipeline` est chargé automatiquement (paused=false) :
+```bash
+docker compose --profile airflow up --build
+```
 
+**Monitoring Grafana** — DB + grafana, UI sur http://localhost:3000 (admin / admin) :
+```bash
+docker compose --profile monitoring up --build              # db + grafana
+docker compose --profile airflow --profile monitoring up    # tout
+```
+
+**Local contre un Postgres existant** :
 ```bash
 pip install -r requirements.txt
 python -m playwright install chromium
@@ -124,6 +139,48 @@ python run_all.py                    # ou lancer script par script
 
 Postgres et Chromium sont installés via le `Dockerfile` (image `mcr.microsoft.com/playwright/python:v1.48.0-jammy`).
 
+### Orchestration Airflow (`airflow/`)
+
+Le DAG `supplier_pipeline` (`airflow/dags/supplier_pipeline.py`) rejoue exactement ce que fait `run_all.py`, mais géré par Airflow : retries par tâche, logs par tâche, historique d'exécutions, trigger manuel depuis l'UI.
+
+Structure du DAG :
+
+```
+collect_b2bmap ─┐
+                ├──▶ price_signal ──▶ contact_info ──▶ enrich ──▶ dedup ──▶ rank ──▶ export
+collect_kerix  ─┘
+```
+
+Les deux `collect_*` tournent **en parallèle** — ils écrivent sur des clés naturelles disjointes (`b2bmap_url` vs `external_url`) protégées par `ON CONFLICT DO NOTHING`, donc les inserts concurrents sont safe. Le reste est séquentiel.
+
+Points d'attention :
+- `schedule=None` — trigger manuel uniquement. La pipeline hit des sites réels et prend 1–2h à plein volume ; on ne veut pas qu'elle tourne sur un cron sans que quelqu'un l'ait décidé. Passer à `'@weekly'` ou similaire si voulu.
+- `max_active_runs=1` — pas de runs concurrents, sinon deux enrichs se marcheraient dessus sur Google Maps (CAPTCHA quasi garanti).
+- L'image Airflow (`airflow/Dockerfile`) étend `apache/airflow:2.10.4-python3.12` avec Playwright + Chromium + le code du projet copié dans `/opt/airflow/project` (sur `PYTHONPATH`).
+- Metadata Airflow dans un service Postgres séparé (`airflow-db`) — les données pipeline restent dans le `db` d'origine.
+- Le service `app` n'est **pas** démarré dans le mode airflow ; il serait redondant.
+
+### Monitoring Grafana (`grafana/`)
+
+Grafana lit directement le `db` du pipeline (datasource Postgres native, pas de plugin). Tout est auto-provisionné au boot depuis `./grafana` :
+
+| Fichier | Rôle |
+|---|---|
+| `grafana/provisioning/datasources/postgres.yml` | Datasource `Suppliers` (uid `suppliers-pg`) → `db:5432/suppliers` |
+| `grafana/provisioning/dashboards/dashboards.yml` | Provider qui charge tout JSON de `/var/lib/grafana/dashboards` |
+| `grafana/dashboards/supplier-pipeline.json` | Le dashboard (12 panels), aussi défini comme home dashboard |
+
+Le dashboard répond à « est-ce que la donnée est bonne ? », pas « est-ce que le service est up » — c'est un pipeline batch, donc ce qui compte c'est la **couverture** et la **composition** :
+
+- **4 stat tiles** — total dédupliqué, split par source, nombre de doublons cross-source marqués par `dedup.py`.
+- **4 gauges** — couverture website / email / phone / score, seuils rouge→ambre→vert à 40% et 70%.
+- **2 bar gauges** — suppliers par catégorie (top 15), distribution des notes Google Maps.
+- **2 tables** — couverture par source (c'est là qu'on voit **quelle** source plombe un taux), et top 25 des mieux notés depuis la vue `ranked_suppliers`.
+
+Tous les panels excluent `duplicate_of_id IS NOT NULL` sauf la tuile doublons, pour que les chiffres correspondent à ce qui sort réellement dans l'export.
+
+**Couleurs (à ne pas casser par accident) :** les deux couleurs de source sont des slots catégoriels (bleu `#3987e5`, orange `#d95926`) choisis pour la séparation daltonienne — validés à ΔE 26.8 en protanopie contre la surface sombre de Grafana. Les seuils de gauge utilisent la palette de statut réservée (`#d03b3b` / `#fab219` / `#0ca30c`), toutes ≥ 3:1 de contraste. Les panels mono-série utilisent une seule teinte, jamais un arc-en-ciel. Si tu ajoutes un panel : garder la correspondance source→couleur stable, sinon un filtre repeint les séries restantes et la lecture devient fausse.
+
 ---
 
 ## 6. CI (`.github/workflows/ci.yml`)
@@ -131,7 +188,8 @@ Postgres et Chromium sont installés via le `Dockerfile` (image `mcr.microsoft.c
 Ancien design : un seul job `pipeline` avec timeout 20 min → timeout garanti dès qu'enrich dépasse (ce qui est le cas normal). **Nouveau design : DAG, un job par stage**, DB chaînée via `pg_dump` en artefact restauré au job suivant via `psql -f`.
 
 ```
-lint-and-test  (rapide, gate)
+airflow-dag-check   (indépendant, en parallèle)
+lint-and-test       (rapide, gate)
      ▼
 collect         (b2bmap + kerix + price_signal)         timeout 60 min
      ▼
@@ -142,6 +200,8 @@ enrich          (Playwright, le stage lourd)            timeout 120 min
 finalize        (dedup + rank + export)                 timeout 15 min
 ```
 
+- `airflow-dag-check` installe Airflow (avec son constraints file officiel) et fait un vrai `DagBag` parse de `airflow/dags/` — échoue sur toute `import_error` ou si aucun DAG n'est trouvé. Volontairement **indépendant** : un DAG cassé ne doit pas bloquer le pipeline, et inversement. Airflow n'est installé que dans ce job (~200 Mo de wheels) pour garder `lint-and-test` rapide.
+- `lint-and-test` fait aussi une **validation structurelle** de `docker-compose.yml` et du provisioning Grafana : services attendus présents, YAML parsables, chaque dashboard JSON a des panels titrés, parenthèses SQL équilibrées, et chaque panel référence un uid de datasource qui existe. Aucune dépendance supplémentaire.
 - Chaque job a son propre service Postgres (postgres:16-alpine).
 - Chaque job dump la DB à la fin (`if: always()` — même si le stage plante, l'état partiel est uploadable pour debug).
 - `KERIX_CI_LIMIT=150` en CI pour éviter les 30 min de scrape Kerix sur chaque PR.

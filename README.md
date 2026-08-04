@@ -262,7 +262,12 @@ This project is yours to own. Read the FastAPI / SQLAlchemy / Celery docs — th
 
 # Abdelhamid's edit
 
-The section above describes the originally planned FastAPI/Postgres/Celery service. What actually shipped is a Python pipeline of small scripts writing to a dockerized Postgres — no FastAPI, no Celery, no HTTP API. The full brief with the current DB schema, per-source notes and remaining tasks lives in [`docs/context.md`](docs/context.md). What's below is enough to get a new dev running it.
+The section above describes the originally planned FastAPI/Postgres/Celery service. What actually shipped is a Python pipeline of small scripts writing to a dockerized Postgres — no FastAPI, no Celery, no HTTP API. What's below is enough to get a new dev running it.
+
+Two companion docs:
+
+- **[`docs/CODE.md`](docs/CODE.md)** — exhaustive code walkthrough. Every module, every function, every non-obvious decision, plus a troubleshooting section. Read this before changing a parser.
+- **[`docs/context.md`](docs/context.md)** — project brief: source rationale, DB schema, current data state, remaining tasks.
 
 ## Sources and pipeline
 
@@ -308,31 +313,129 @@ Migrations in `db.py` are `ADD COLUMN IF NOT EXISTS` / `DROP COLUMN IF EXISTS` �
 
 ## How to run
 
-**Fully dockerized (recommended):**
+**TL;DR:** `docker compose up --build` runs the pipeline once. Press Ctrl+C when done. Data is in the `suppliers` Postgres database; export is in `data/ranked/*.csv`.
+
+Three modes, pick what fits:
+
+### One-shot (default)
+**Best for:** testing, CI, a one-time full run.
 
 ```bash
 docker compose up --build
 ```
 
-Postgres 16 comes up first, the app container waits for it to be healthy, runs `run_all.py`, and exits. DB data persists in the `pgdata` volume.
+- Starts the database and runs `run_all.py` end-to-end
+- Exits when done (Ctrl+C to stop early)
+- Database persists in the `pgdata` volume; run again with `--build` only if you changed code or want a fresh DB
+- Deliverable: `data/ranked/all.csv` + one CSV per category
 
-**Local against a running Postgres:**
+To clear the database and re-run:
+```bash
+docker compose down -v      # wipe volumes
+docker compose up --build   # start fresh
+```
+
+### Airflow-orchestrated
+**Best for:** development, monitoring task status, retries, per-stage logs.
 
 ```bash
+docker compose --profile airflow up --build
+```
+
+- Starts Airflow web UI on http://localhost:8080 (login: admin / admin)
+- Database is separate and persists
+- The DAG `supplier_pipeline` is auto-loaded and unpaused — trigger it from the UI by clicking the play button, or:
+
+```bash
+docker compose exec airflow airflow dags trigger supplier_pipeline
+```
+
+- Monitor task status in the UI; click a task to see its logs
+- Re-run any stage alone by clearing its XCom output and retriggering (see **Airflow** section)
+
+### With monitoring
+**Best for:** seeing data quality metrics as they fill.
+
+```bash
+docker compose --profile monitoring up --build            # db + grafana
+docker compose --profile airflow --profile monitoring up  # everything
+```
+
+- Grafana on http://localhost:3000 (login: admin / admin)
+- The **Supplier Pipeline** dashboard is auto-provisioned as the home page
+- Shows coverage, composition, per-source breakdowns, top-rated suppliers
+- Refresh manually (Grafana doesn't auto-refresh; set up queries for that if needed)
+
+### Local development (no containers)
+**Best for:** code editing, running individual stages, debugging.
+
+```bash
+# 1. Start Postgres separately (e.g., on your machine or another container)
+#    or keep docker compose running and just skip the `app` service
+
+# 2. Install dependencies
 pip install -r requirements.txt
 python -m playwright install chromium
+
+# 3. Point to your Postgres
 export DATABASE_URL=postgresql://postgres:postgres@localhost:5432/suppliers
+
+# 4. Run the whole pipeline
 python run_all.py
-# or stage by stage:
+
+# OR run individual stages (they all read/write to the same DB)
 python collect.py
 python kerix_collect.py
 python price_signal.py
 python contact_info_collect.py
-python enrich.py
+python enrich.py  # longest stage, ~90 min
 python dedup.py
 python rank.py
-python export.py
+python export.py  # writes data/ranked/*.csv
 ```
+
+Resume mode (default in all stages) skips work already done, so re-running after a crash continues from where it left off.
+
+## Airflow
+
+`airflow/dags/supplier_pipeline.py` reproduces `run_all.py` as a DAG so you get retries, per-task logs, an execution history and a manual trigger button:
+
+```
+collect_b2bmap ─┐
+                ├──▶ price_signal ──▶ contact_info ──▶ enrich ──▶ dedup ──▶ rank ──▶ export
+collect_kerix  ─┘
+```
+
+Notes:
+- `collect_b2bmap` and `collect_kerix` run **in parallel** — they write disjoint natural keys (`b2bmap_url` vs `external_url`) with `ON CONFLICT DO NOTHING`, so concurrent inserts are safe.
+- `schedule=None`, `max_active_runs=1` — manual trigger only, no concurrent runs (two enrichs would trip Google Maps CAPTCHAs).
+- Per-task `execution_timeout` — sized like the CI job budgets (15 min b2bmap, 60 min kerix, 20 min contact-info, 120 min enrich, 5 min for the rest).
+- Airflow image (`airflow/Dockerfile`) extends `apache/airflow:2.10.4-python3.12` with Playwright/Chromium + pipeline code baked into `/opt/airflow/project` (on `PYTHONPATH`).
+- Airflow metadata lives in a separate `airflow-db` service — the pipeline `db` is untouched.
+- The `app` service is not started in this profile (Airflow tasks call the same code).
+
+## Monitoring (Grafana)
+
+```bash
+docker compose --profile monitoring up
+```
+
+Grafana on http://localhost:3000 (admin/admin). The Postgres datasource and the **Supplier Pipeline** dashboard are auto-provisioned from `./grafana` — nothing to click through, and the dashboard is set as the home page.
+
+The dashboard answers "is the data any good?", not "is the service up" — this is a batch pipeline, so coverage and composition are what matter:
+
+| Panel | Shows |
+|---|---|
+| 4 stat tiles | Total deduplicated suppliers, split by source, and how many rows `dedup.py` flagged as cross-source duplicates |
+| 4 gauges | Website / email / phone / Google-Maps-score coverage, red→amber→green against 40% and 70% |
+| Suppliers by category | Top 15 categories, horizontal bars with direct value labels |
+| Rating distribution | Suppliers bucketed by star rating |
+| Field coverage by source | The gauge numbers split per source — this is where you see *which* source is dragging a rate down |
+| Top-rated suppliers | Straight from the `ranked_suppliers` view, same ordering `export.py` writes to CSV |
+
+Every panel excludes `duplicate_of_id IS NOT NULL` rows except the duplicates tile, so the numbers match what actually lands in the export.
+
+A note on colors, since it's easy to undo by accident: the two source colors are categorical slots (blue `#3987e5`, orange `#d95926`) chosen for colorblind separation — validated at ΔE 26.8 under protanopia against Grafana's dark panel surface. The gauge/threshold colors are the reserved status palette (`#d03b3b` / `#fab219` / `#0ca30c`), all clearing 3:1 contrast. Single-series panels use one hue rather than a rainbow. If you add a panel, keep source→color stable so a filter never repaints the survivors.
 
 ## Tests
 
@@ -373,8 +476,16 @@ email_enrich.py           Standalone email hunter (not in run_all)
 run_all.py                Local orchestrator
 db.py                     Postgres schema + connection
 
-Dockerfile                Playwright + Python image
-docker-compose.yml        db + app services
+Dockerfile                Playwright + Python image (the `app` service)
+docker-compose.yml        db + app, + airflow/grafana behind compose profiles
+airflow/
+├── Dockerfile            Airflow image extended with Playwright + project code
+└── dags/
+    └── supplier_pipeline.py   The DAG mirroring run_all.py
+grafana/
+├── provisioning/         Datasource + dashboard providers (auto-loaded)
+└── dashboards/
+    └── supplier-pipeline.json  Coverage & composition dashboard
 requirements.txt
 
 tests/                    pytest suite (parsers only)
