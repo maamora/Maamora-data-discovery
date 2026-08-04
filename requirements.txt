@@ -17,3 +17,5 @@ psycopg[binary]==3.2.3
 # Dev / tests
 pytest==7.4.3
 flake8==6.1.0
+# CI config validation parses docker-compose.yml + Grafana provisioning
+pyyaml==6.0.2

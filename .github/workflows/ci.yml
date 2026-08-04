@@ -105,8 +105,8 @@ jobs:
           if [ $code -eq 5 ]; then exit 0; fi
           exit $code
 
-      # Cheap structural checks — no extra deps, catches a fat-fingered
-      # dashboard/compose edit before it silently breaks provisioning.
+      # Cheap structural checks — catches a fat-fingered dashboard/compose
+      # edit before it silently breaks provisioning.
       - name: Validate compose + Grafana provisioning
         run: |
           python - <<'PY'
