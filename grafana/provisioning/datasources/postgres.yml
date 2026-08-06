@@ -1,0 +1,20 @@
+# Auto-provisioned on first boot — no clicking through the UI to add the
+# datasource. Points at the same `db` service the pipeline writes to.
+apiVersion: 1
+
+datasources:
+  - name: Suppliers
+    uid: suppliers-pg
+    type: postgres
+    access: proxy
+    url: db:5432
+    database: suppliers
+    user: postgres
+    secureJsonData:
+      password: postgres
+    jsonData:
+      sslmode: disable
+      postgresVersion: 1600
+      timescaledb: false
+    isDefault: true
+    editable: true

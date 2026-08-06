@@ -5,7 +5,80 @@ on:
     branches: [master]
   pull_request:
 
+# The pipeline is split into one job per stage so no single job hits the
+# 20-min ceiling and each stage's timeout can be sized to its real cost.
+#
+# DAG (all after lint-and-test):
+#
+#     lint-and-test
+#          │
+#          ▼
+#     collect (b2bmap + kerix + price_signal)     [60 min]
+#          │
+#          ▼
+#     contact-info                                [20 min]
+#          │
+#          ▼
+#     enrich   (Playwright, Google Maps, slow)    [120 min]
+#          │
+#          ▼
+#     finalize (dedup + rank + export)            [10 min]
+#
+# Stages are serialized (not fanned out) because contact-info and enrich
+# both mutate the same DB but on different tables; running them in parallel
+# would fork the DB state and there's no clean way to merge two divergent
+# pg_dumps back together. Serial keeps it simple.
+#
+# DB state is chained between jobs via pg_dump/psql on the built-in
+# postgres:16-alpine service container: each job dumps at the end, next
+# job downloads the artifact and psql-restores it into its own fresh service.
+
+env:
+  PY_VERSION: "3.12"
+  # Reduce Kerix volume for CI vs the 1950 used locally — a couple of
+  # hundred is enough to exercise the pipeline end-to-end without paying
+  # 30+ minutes of scrape time on every PR.
+  KERIX_CI_LIMIT: "150"
+
 jobs:
+  # Independent of the pipeline DAG below — a broken Airflow DAG shouldn't
+  # block the CI pipeline (or vice versa). Runs in parallel with
+  # lint-and-test. Installs Airflow only in this job to keep the other
+  # jobs' setup fast (Airflow + its deps is ~200MB of wheels).
+  airflow-dag-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install project + Airflow
+        run: |
+          pip install -r requirements.txt
+          pip install "apache-airflow==2.10.4" \
+            --constraint "https://raw.githubusercontent.com/apache/airflow/constraints-2.10.4/constraints-3.12.txt"
+      - name: Validate DAG parses without errors
+        env:
+          AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+          # DAG imports the pipeline modules; PYTHONPATH makes them findable
+          # the same way the airflow image does at runtime.
+          PYTHONPATH: ${{ github.workspace }}
+        run: |
+          python - <<'PY'
+          from airflow.models.dagbag import DagBag
+          bag = DagBag(dag_folder="airflow/dags", include_examples=False)
+          if bag.import_errors:
+              for f, err in bag.import_errors.items():
+                  print(f"\n=== {f} ===\n{err}")
+              raise SystemExit("DAG import errors")
+          if not bag.dags:
+              raise SystemExit("No DAGs found under airflow/dags/")
+          print(f"OK: {len(bag.dags)} DAG(s): {sorted(bag.dags)}")
+          for dag_id, dag in bag.dags.items():
+              print(f"  {dag_id}: {len(dag.tasks)} tasks")
+          PY
+
   lint-and-test:
     runs-on: ubuntu-latest
     steps:
@@ -20,7 +93,7 @@ jobs:
         run: pip install -r requirements.txt
 
       - name: Lint (flake8)
-        run: flake8 --max-line-length=100 --extend-ignore=E501 collect.py contact_info_collect.py enrich.py rank.py run_all.py db.py kerix_collect.py export.py price_signal.py
+        run: flake8 --max-line-length=100 --extend-ignore=E501 collect.py contact_info_collect.py enrich.py rank.py run_all.py db.py kerix_collect.py export.py price_signal.py dedup.py airflow/dags/supplier_pipeline.py
 
       - name: Run tests
         shell: bash
@@ -32,9 +105,107 @@ jobs:
           if [ $code -eq 5 ]; then exit 0; fi
           exit $code
 
-  pipeline:
-    runs-on: ubuntu-latest
+      # Cheap structural checks — catches a fat-fingered dashboard/compose
+      # edit before it silently breaks provisioning.
+      - name: Validate compose + Grafana provisioning
+        run: |
+          python - <<'PY'
+          import json, glob, sys, yaml
+
+          errs = []
+
+          compose = yaml.safe_load(open("docker-compose.yml"))
+          svcs = compose["services"]
+          for expected in ("db", "app", "airflow", "grafana"):
+              if expected not in svcs:
+                  errs.append(f"docker-compose.yml: missing service {expected!r}")
+          print(f"compose services: {sorted(svcs)}")
+
+          for f in glob.glob("grafana/provisioning/**/*.yml", recursive=True):
+              yaml.safe_load(open(f))
+              print(f"provisioning OK: {f}")
+
+          ds = yaml.safe_load(open("grafana/provisioning/datasources/postgres.yml"))
+          uids = {d["uid"] for d in ds["datasources"]}
+
+          for f in glob.glob("grafana/dashboards/*.json"):
+              dash = json.load(open(f))
+              panels = dash.get("panels", [])
+              if not panels:
+                  errs.append(f"{f}: no panels")
+              for p in panels:
+                  if "title" not in p:
+                      errs.append(f"{f}: panel {p.get('id')} has no title")
+                  for t in p.get("targets", []):
+                      sql = t.get("rawSql", "")
+                      if sql.count("(") != sql.count(")"):
+                          errs.append(f"{f}: panel {p.get('id')} unbalanced parens in SQL")
+                  uid = (p.get("datasource") or {}).get("uid")
+                  if uid and uid not in uids:
+                      errs.append(f"{f}: panel {p.get('id')} references unknown datasource uid {uid!r}")
+              print(f"dashboard OK: {f} ({len(panels)} panels)")
+
+          if errs:
+              print("\nFAILURES:")
+              for e in errs:
+                  print(f"  - {e}")
+              sys.exit(1)
+          print("\nAll config checks passed.")
+          PY
+
+  collect:
     needs: lint-and-test
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: suppliers
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d suppliers"
+          --health-interval 3s
+          --health-timeout 3s
+          --health-retries 20
+    env:
+      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/suppliers
+      PGPASSWORD: postgres
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: collect (b2bmap)
+        run: python -c "import collect; collect.save(collect.scrape(pages=3, include_categories=True))"
+
+      - name: collect (kerix)
+        run: python -c "import kerix_collect; kerix_collect.save(kerix_collect.scrape(limit=int('${{ env.KERIX_CI_LIMIT }}')))"
+
+      - name: price_signal
+        run: python price_signal.py
+
+      - name: Dump DB
+        if: always()
+        run: pg_dump -h localhost -U postgres suppliers > suppliers.sql
+
+      - name: Upload DB snapshot
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: db-after-collect
+          path: suppliers.sql
+
+  contact-info:
+    needs: collect
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     services:
       postgres:
@@ -52,32 +223,146 @@ jobs:
           --health-retries 20
     env:
       DATABASE_URL: postgresql://postgres:postgres@localhost:5432/suppliers
+      PGPASSWORD: postgres
     steps:
       - uses: actions/checkout@v5
-
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
           cache: pip
+      - name: Install dependencies
+        run: pip install -r requirements.txt
 
+      - name: Restore previous DB snapshot
+        uses: actions/download-artifact@v4
+        with:
+          name: db-after-collect
+      - name: psql restore
+        run: psql -h localhost -U postgres -d suppliers -f suppliers.sql
+
+      - name: contact-info
+        run: python contact_info_collect.py
+
+      - name: Dump DB
+        if: always()
+        run: pg_dump -h localhost -U postgres suppliers > suppliers.sql
+
+      - name: Upload DB snapshot
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: db-after-contact-info
+          path: suppliers.sql
+
+  enrich:
+    needs: contact-info
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: suppliers
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d suppliers"
+          --health-interval 3s
+          --health-timeout 3s
+          --health-retries 20
+    env:
+      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/suppliers
+      PGPASSWORD: postgres
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
       - name: Install dependencies
         run: pip install -r requirements.txt
 
       - name: Install Chromium for Playwright
         run: python -m playwright install --with-deps chromium
 
-      - name: Run pipeline
-        run: python run_all.py
+      - name: Restore previous DB snapshot
+        uses: actions/download-artifact@v4
+        with:
+          name: db-after-contact-info
+      - name: psql restore
+        run: psql -h localhost -U postgres -d suppliers -f suppliers.sql
 
-      - name: Dump database
+      - name: enrich
+        run: python enrich.py
+
+      - name: Dump DB
         if: always()
-        env:
-          PGPASSWORD: postgres
         run: pg_dump -h localhost -U postgres suppliers > suppliers.sql
 
-      - name: Upload DB dump
+      - name: Upload DB snapshot
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: suppliers-db-dump
+          name: db-after-enrich
           path: suppliers.sql
+
+  finalize:
+    needs: enrich
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: suppliers
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d suppliers"
+          --health-interval 3s
+          --health-timeout 3s
+          --health-retries 20
+    env:
+      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/suppliers
+      PGPASSWORD: postgres
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Restore previous DB snapshot
+        uses: actions/download-artifact@v4
+        with:
+          name: db-after-enrich
+      - name: psql restore
+        run: psql -h localhost -U postgres -d suppliers -f suppliers.sql
+
+      - name: dedup
+        run: python dedup.py
+
+      - name: rank
+        run: python rank.py
+
+      - name: export
+        run: python export.py
+
+      - name: Dump final DB
+        if: always()
+        run: pg_dump -h localhost -U postgres suppliers > suppliers-final.sql
+
+      - name: Upload final DB dump + CSV export
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pipeline-output
+          path: |
+            suppliers-final.sql
+            data/
