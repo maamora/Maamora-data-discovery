@@ -14,6 +14,7 @@ meant as a starting point a human edits before sending, per the project's
 ground rules ("drafts only, a human always sends").
 """
 import csv
+import hashlib
 import os
 import re
 
@@ -22,10 +23,23 @@ from db import connect, init_schema
 OUT_DIR = os.path.join("data", "ranked")
 
 
+MAX_SLUG_LEN = 60
+
+
 def slugify(text):
     text = (text or "uncategorized").strip().lower()
     text = re.sub(r"[^a-z0-9]+", "-", text).strip("-")
-    return text or "uncategorized"
+    text = text or "uncategorized"
+    # CHANGED: some Kerix listings have a 'category' field that's
+    # actually a full paragraph (company description) rather than a
+    # short category name -- unbounded slugify() produced filenames
+    # over 250 chars, which Windows refuses to create (OSError: Invalid
+    # argument). Cap the length and add a short hash suffix so two
+    # different long categories don't collide into the same file.
+    if len(text) > MAX_SLUG_LEN:
+        digest = hashlib.md5(text.encode()).hexdigest()[:8]
+        text = text[:MAX_SLUG_LEN].rstrip("-") + "-" + digest
+    return text
 
 
 def draft_outreach(row):
