@@ -24,22 +24,86 @@ OUT_DIR = os.path.join("data", "ranked")
 
 
 MAX_SLUG_LEN = 60
+# CHANGED: some Kerix listings have 'category' filled with a full
+# description ("AB Location is a Moroccan company specializing in...")
+# instead of a short category name. Previously each of these produced
+# its OWN file (unique truncated text + hash), burying real category
+# files under hundreds of one-supplier files.
+#
+# FIX v2: rather than dumping every long description into one generic
+# bucket (which hid genuinely high-scoring suppliers from the category
+# file a commercial user would actually open, e.g. a great textile
+# supplier missing from textiles-leather-jute.csv), search the
+# description for keywords matching the 22 known categories already
+# used for B2BMap (see collect.py CATEGORY_SLUGS) and file the supplier
+# under that real category when a keyword match is found. Only
+# descriptions that match NO known category fall back to the generic
+# bucket -- a much smaller, more honest "genuinely uncategorized" pile.
+DESCRIPTION_WORD_THRESHOLD = 8
+
+# category slug -> keywords to look for in a free-text description.
+# Slugs match collect.py's CATEGORY_SLUGS (minus "-product-suppliers")
+# so B2BMap and Kerix suppliers end up in the same-named files.
+CATEGORY_KEYWORDS = {
+    "agro-agriculture": ["agriculture", "agricultural", "farming", "crop", "produce"],
+    "apparel-fashion": ["apparel", "fashion", "clothing", "garment", "textile wear"],
+    "arts-crafts-gifts": ["craft", "handicraft", "artisan", "gift", "souvenir"],
+    "automotive-automobile": ["automotive", "automobile", "vehicle", "car parts"],
+    "chemicals": ["chemical", "chemicals"],
+    "computer-it": ["computer", "software", "it solutions", "information technology"],
+    "construction-real-estate": ["construction", "real estate", "building", "civil engineering"],
+    "electronics-electrical": ["electronic", "electrical"],
+    "energy-power": ["energy", "power", "solar", "renewable"],
+    "food-beverage": ["food", "beverage", "olive", "agri-food", "dairy"],
+    "furniture-decor": ["furniture", "decor", "interior design"],
+    "health-medical": ["health", "medical", "pharmaceutical", "hospital"],
+    "home-appliances": ["home appliance", "household appliance"],
+    "lights-lighting": ["lighting", "lights"],
+    "machinery-industrial": ["machinery", "industrial equipment", "manufacturing"],
+    "minerals-raw-materials": ["minerals", "raw material", "mining"],
+    "office": ["office supplies", "office equipment"],
+    "paper-printing-packaging": ["printing", "packaging", "paper"],
+    "rubber-plastic": ["rubber", "plastic"],
+    "security-protection": ["security", "surveillance", "protection"],
+    "sports-entertainment": ["sports", "entertainment", "leisure"],
+    "textiles-leather-jute": ["textile", "leather", "jute", "fabric"],
+    "tools-hardware": ["tools", "hardware", "pylons", "metal structures", "telecommunications masts"],
+}
 
 
 def slugify(text):
     text = (text or "uncategorized").strip().lower()
     text = re.sub(r"[^a-z0-9]+", "-", text).strip("-")
     text = text or "uncategorized"
-    # CHANGED: some Kerix listings have a 'category' field that's
-    # actually a full paragraph (company description) rather than a
-    # short category name -- unbounded slugify() produced filenames
-    # over 250 chars, which Windows refuses to create (OSError: Invalid
-    # argument). Cap the length and add a short hash suffix so two
-    # different long categories don't collide into the same file.
     if len(text) > MAX_SLUG_LEN:
         digest = hashlib.md5(text.encode()).hexdigest()[:8]
         text = text[:MAX_SLUG_LEN].rstrip("-") + "-" + digest
     return text
+
+
+def category_group_key(raw_category):
+    """Return the slug used to GROUP suppliers into files. Short,
+    clean category names (most B2BMap suppliers, well-filled Kerix
+    listings) are slugified directly. Long free-text descriptions
+    (common on Kerix) are matched against CATEGORY_KEYWORDS first --
+    only genuinely unmatched descriptions fall into the generic
+    'kerix-non-classes' bucket. The full/original category text is
+    still kept as-is in the CSV content itself; this only affects
+    which FILE a row lands in."""
+    text = (raw_category or "").strip()
+    if not text:
+        return "uncategorized"
+
+    word_count = len(text.split())
+    if word_count <= DESCRIPTION_WORD_THRESHOLD:
+        return slugify(text)
+
+    lower = text.lower()
+    for slug, keywords in CATEGORY_KEYWORDS.items():
+        if any(kw in lower for kw in keywords):
+            return slug
+
+    return "kerix-non-classes"
 
 
 def draft_outreach(row):
@@ -113,7 +177,7 @@ def main():
 
     by_category = {}
     for r, export_r in zip(rows, export_rows):
-        slug = slugify(r.get("category"))
+        slug = category_group_key(r.get("category"))
         by_category.setdefault(slug, []).append(export_r)
 
     for slug, cat_rows in by_category.items():
