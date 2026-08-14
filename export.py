@@ -6,104 +6,23 @@ supplier (per the original brief's Definition of Done -- this was never
 implemented by any prior stage).
 
 Output:
-  data/ranked/all.csv                -- every supplier, best-to-worst
-  data/ranked/<category-slug>.csv    -- one file per category
+  data/ranked/all.csv                    -- every supplier, best-to-worst
+  data/ranked/<maamora_category>.csv     -- one file per Maamora vertical
+                                             (Books, Toys & Baby, Clothes,
+                                             Electronics... computed by
+                                             filter_suppliers.py, run that
+                                             stage first)
 
 The outreach message is a template, not personalized copywriting -- it's
 meant as a starting point a human edits before sending, per the project's
 ground rules ("drafts only, a human always sends").
 """
 import csv
-import hashlib
 import os
-import re
 
 from db import connect, init_schema
 
 OUT_DIR = os.path.join("data", "ranked")
-
-
-MAX_SLUG_LEN = 60
-# CHANGED: some Kerix listings have 'category' filled with a full
-# description ("AB Location is a Moroccan company specializing in...")
-# instead of a short category name. Previously each of these produced
-# its OWN file (unique truncated text + hash), burying real category
-# files under hundreds of one-supplier files.
-#
-# FIX v2: rather than dumping every long description into one generic
-# bucket (which hid genuinely high-scoring suppliers from the category
-# file a commercial user would actually open, e.g. a great textile
-# supplier missing from textiles-leather-jute.csv), search the
-# description for keywords matching the 22 known categories already
-# used for B2BMap (see collect.py CATEGORY_SLUGS) and file the supplier
-# under that real category when a keyword match is found. Only
-# descriptions that match NO known category fall back to the generic
-# bucket -- a much smaller, more honest "genuinely uncategorized" pile.
-DESCRIPTION_WORD_THRESHOLD = 8
-
-# category slug -> keywords to look for in a free-text description.
-# Slugs match collect.py's CATEGORY_SLUGS (minus "-product-suppliers")
-# so B2BMap and Kerix suppliers end up in the same-named files.
-CATEGORY_KEYWORDS = {
-    "agro-agriculture": ["agriculture", "agricultural", "farming", "crop", "produce"],
-    "apparel-fashion": ["apparel", "fashion", "clothing", "garment", "textile wear"],
-    "arts-crafts-gifts": ["craft", "handicraft", "artisan", "gift", "souvenir"],
-    "automotive-automobile": ["automotive", "automobile", "vehicle", "car parts"],
-    "chemicals": ["chemical", "chemicals"],
-    "computer-it": ["computer", "software", "it solutions", "information technology"],
-    "construction-real-estate": ["construction", "real estate", "building", "civil engineering"],
-    "electronics-electrical": ["electronic", "electrical"],
-    "energy-power": ["energy", "power", "solar", "renewable"],
-    "food-beverage": ["food", "beverage", "olive", "agri-food", "dairy"],
-    "furniture-decor": ["furniture", "decor", "interior design"],
-    "health-medical": ["health", "medical", "pharmaceutical", "hospital"],
-    "home-appliances": ["home appliance", "household appliance"],
-    "lights-lighting": ["lighting", "lights"],
-    "machinery-industrial": ["machinery", "industrial equipment", "manufacturing"],
-    "minerals-raw-materials": ["minerals", "raw material", "mining"],
-    "office": ["office supplies", "office equipment"],
-    "paper-printing-packaging": ["printing", "packaging", "paper"],
-    "rubber-plastic": ["rubber", "plastic"],
-    "security-protection": ["security", "surveillance", "protection"],
-    "sports-entertainment": ["sports", "entertainment", "leisure"],
-    "textiles-leather-jute": ["textile", "leather", "jute", "fabric"],
-    "tools-hardware": ["tools", "hardware", "pylons", "metal structures", "telecommunications masts"],
-}
-
-
-def slugify(text):
-    text = (text or "uncategorized").strip().lower()
-    text = re.sub(r"[^a-z0-9]+", "-", text).strip("-")
-    text = text or "uncategorized"
-    if len(text) > MAX_SLUG_LEN:
-        digest = hashlib.md5(text.encode()).hexdigest()[:8]
-        text = text[:MAX_SLUG_LEN].rstrip("-") + "-" + digest
-    return text
-
-
-def category_group_key(raw_category):
-    """Return the slug used to GROUP suppliers into files. Short,
-    clean category names (most B2BMap suppliers, well-filled Kerix
-    listings) are slugified directly. Long free-text descriptions
-    (common on Kerix) are matched against CATEGORY_KEYWORDS first --
-    only genuinely unmatched descriptions fall into the generic
-    'kerix-non-classes' bucket. The full/original category text is
-    still kept as-is in the CSV content itself; this only affects
-    which FILE a row lands in."""
-    text = (raw_category or "").strip()
-    if not text:
-        return "uncategorized"
-
-    word_count = len(text.split())
-    if word_count <= DESCRIPTION_WORD_THRESHOLD:
-        return slugify(text)
-
-    lower = text.lower()
-    for slug, keywords in CATEGORY_KEYWORDS.items():
-        if any(kw in lower for kw in keywords):
-            return slug
-
-    return "kerix-non-classes"
 
 
 def draft_outreach(row):
@@ -123,9 +42,9 @@ def draft_outreach(row):
 
 
 FIELDNAMES = [
-    "name", "category", "location", "website", "contact", "email",
-    "price_signal", "score", "source", "b2bmap_url",
-    "external_url", "outreach_draft",
+    "name", "category", "maamora_category", "location",
+    "website", "contact", "email", "price_signal", "score", "source",
+    "b2bmap_url", "external_url", "outreach_draft",
 ]
 
 
@@ -133,11 +52,18 @@ def fetch_rows():
     init_schema()
     with connect() as c:
         with c.cursor() as cur:
-            # CHANGED: exclude rows marked as duplicates by dedup.py --
-            # they stay in the DB for review, but shouldn't appear
-            # twice in the final export.
+            # CHANGED: exclude rows marked as duplicates by dedup.py,
+            # and suppliers explicitly marked unsuitable by
+            # filter_suppliers.py (too large, known big brand, or
+            # unreachable). COALESCE(..., TRUE) means rows not yet
+            # evaluated (NULL) are kept rather than silently dropped
+            # if filter_suppliers.py hasn't been run yet.
             cur.execute(
-                "SELECT * FROM ranked_suppliers WHERE duplicate_of_id IS NULL"
+                """
+                SELECT * FROM ranked_suppliers
+                WHERE duplicate_of_id IS NULL
+                  AND COALESCE(suitable_supplier, TRUE) = TRUE
+                """
             )
             return cur.fetchall()
 
@@ -146,6 +72,10 @@ def to_export_row(row):
     return {
         "name": row.get("name") or "",
         "category": row.get("category") or "",
+        # CHANGED: added -- makes the filtering decision auditable
+        # directly in the CSV, instead of being invisible/only checkable
+        # in pgAdmin. Answers "why is this supplier in this file?".
+        "maamora_category": row.get("maamora_category") or "",
         "location": row.get("location") or "",
         "website": row.get("website") or "",
         "contact": row.get("contact") or row.get("contact_phone") or "",
@@ -169,6 +99,22 @@ def write_csv(path, rows):
 
 def main():
     rows = fetch_rows()
+
+    # CHANGED: explicit, impossible-to-miss warning if filter_suppliers.py
+    # was never run (or run on stale data) -- prevents silently exporting
+    # everyone unfiltered via the COALESCE safety net in fetch_rows()
+    # without the person realizing it. This was reported as "nothing got
+    # filtered" -- most likely cause: this stage ran out of order.
+    unevaluated = sum(1 for r in rows if r.get("suitable_supplier") is None)
+    if unevaluated > 0:
+        print(f"\n{'!' * 60}")
+        print(f"WARNING: {unevaluated}/{len(rows)} suppliers have never been "
+              f"evaluated by filter_suppliers.py (suitable_supplier is NULL).")
+        print("They are being INCLUDED UNFILTERED in this export.")
+        print("Run 'python filter_suppliers.py' BEFORE export.py, then re-run "
+              "export.py, to apply the size/relevance/contactability filter.")
+        print(f"{'!' * 60}\n")
+
     export_rows = [to_export_row(r) for r in rows]
 
     all_path = os.path.join(OUT_DIR, "all.csv")
@@ -177,7 +123,21 @@ def main():
 
     by_category = {}
     for r, export_r in zip(rows, export_rows):
-        slug = category_group_key(r.get("category"))
+        # CHANGED: use maamora_category directly -- it's already computed
+        # by filter_suppliers.py and stored in the DB, scoped to
+        # Maamora's actual 12 product verticals (Books, Toys & Baby,
+        # Clothes, Electronics...). Previously this called
+        # category_group_key(r.get("category")), a SEPARATE, never-
+        # synced classifier based on B2BMap's old 22 generic B2B
+        # categories -- the two systems disagreed, and the fallback to
+        # slugify() on raw text produced one file per unique short
+        # category string (dozens of one-supplier files).
+        # suitable_supplier=TRUE guarantees maamora_category is set (see
+        # filter_suppliers.py's is_suitable()); the "uncategorized"
+        # fallback only fires for rows filter_suppliers.py never
+        # evaluated (kept in the export via the COALESCE safety net in
+        # fetch_rows()).
+        slug = r.get("maamora_category") or "uncategorized-not-yet-filtered"
         by_category.setdefault(slug, []).append(export_r)
 
     for slug, cat_rows in by_category.items():
