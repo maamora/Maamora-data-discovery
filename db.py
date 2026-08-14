@@ -38,6 +38,22 @@ ALTER TABLE suppliers ADD COLUMN IF NOT EXISTS external_url TEXT UNIQUE;
 -- are never deleted -- export.py excludes them, but they stay in the
 -- DB for debugging/review.
 ALTER TABLE suppliers ADD COLUMN IF NOT EXISTS duplicate_of_id INTEGER REFERENCES suppliers(id);
+-- suitable_supplier: NULL until filter_suppliers.py evaluates it.
+-- TRUE/FALSE marks whether this supplier is realistically reachable
+-- and workable for Maamora (SME-scale, has contact info) vs. a large
+-- multinational (BMW, Mercedes...) that appeared in the raw scrape but
+-- isn't an actionable prospect. Non-destructive, same pattern as
+-- duplicate_of_id -- nothing is deleted, export.py just filters on it.
+ALTER TABLE suppliers ADD COLUMN IF NOT EXISTS suitable_supplier BOOLEAN;
+-- maamora_category: which of Maamora's real product verticals (Books,
+-- Toys & Baby, Clothes, Electronics, Home Decor, Pets, Health & Beauty,
+-- Sports, Jewelry, Gaming Accessories, Food, Cars -- taken directly
+-- from maamora.ma's own category menu) this supplier's activity was
+-- matched to, if any. NULL means no match -- filter_suppliers.py
+-- treats that as "not relevant", separate from the size/contactability
+-- criteria. Kept as its own column (not folded into suitable_supplier)
+-- so the reason for exclusion stays inspectable in pgAdmin.
+ALTER TABLE suppliers ADD COLUMN IF NOT EXISTS maamora_category TEXT;
 
 CREATE TABLE IF NOT EXISTS contacts (
     id             SERIAL PRIMARY KEY,
@@ -72,7 +88,7 @@ CREATE VIEW ranked_suppliers AS
 SELECT
     s.id, s.name, s.category, s.location, s.website, s.contact,
     s.price_signal, s.source, s.score, s.b2bmap_url,
-    s.external_url, s.duplicate_of_id,
+    s.external_url, s.duplicate_of_id, s.suitable_supplier, s.maamora_category,
     c.contact_person, c.phone AS contact_phone, c.whatsapp, c.email,
     c.address, c.zip_code, c.state, c.city, c.country
 FROM suppliers s

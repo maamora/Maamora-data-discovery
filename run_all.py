@@ -10,6 +10,7 @@ import export
 import kerix_collect
 import price_signal
 import rank
+import filter_suppliers
 
 
 def stage(name, fn):
@@ -43,6 +44,7 @@ def main():
     # get excluded from the export below. Non-destructive: duplicate
     # rows stay in the DB for review, just filtered out of the CSV.
     stage("dedup", dedup.main)
+    stage("filter_suppliers", filter_suppliers.main)
     # CHANGED: new final stage -- writes the actual CSV deliverable the
     # brief's Definition of Done requires (this never existed before).
     stage("export", export.main)
