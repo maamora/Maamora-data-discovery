@@ -49,6 +49,7 @@ Usage:
     python filter_suppliers.py
 """
 import re
+import unicodedata
 
 from db import connect, init_schema
 
@@ -78,35 +79,88 @@ KNOWN_LARGE_BRANDS = [
 # -- some genuinely relevant suppliers with unusual phrasing will be
 # missed, and this is flagged as a known limitation, same spirit as
 # CATEGORY_KEYWORDS in export.py.
+#
+# CHANGED: broadened each list with plural forms and French synonyms.
+# B2BMap/Kerix listings are overwhelmingly in French, but the original
+# lists were mostly English + a handful of unaccented French words, so
+# accented listings ("vêtements", "électroménager", "bébé"...) and
+# plain French plurals ("jouets", "bijoux"...) were silently missed --
+# not "not relevant", just never matched. classify_maamora_category()
+# strips accents off both the supplier text and these keywords before
+# matching (see strip_accents()), so entries below are written
+# unaccented on purpose -- e.g. "electromenager" also matches
+# "électroménager" in the raw text.
 MAAMORA_CATEGORY_KEYWORDS = {
-    "books": ["book", "livre", "editions", "publishing", "librairie"],
-    "toys-baby": ["toy", "jouet", "baby", "bebe", "children's product", "puericulture"],
+    "books": [
+        "book", "books", "livre", "livres", "livret", "edition", "editions",
+        "publishing", "publisher", "librairie",
+    ],
+    "toys-baby": [
+        "toy", "toys", "jouet", "jouets", "baby", "babies", "bebe", "bebes",
+        "children's product", "kids product", "puericulture", "poussette",
+        "poussettes",
+    ],
     "clothes": [
-        "clothing", "apparel", "fashion", "garment", "textile wear",
-        "vetement", "pret-a-porter",
+        "clothing", "apparel", "fashion", "garment", "garments",
+        "textile wear", "vetement", "vetements", "confection",
+        "pret-a-porter", "chaussure", "chaussures", "mode",
     ],
     "electronics": [
-        "electronic", "electronics", "gadget", "smartphone", "computer",
-        "appliance", "electromenager",
+        "electronic", "electronics", "electronique", "gadget", "gadgets",
+        "smartphone", "smartphones", "computer", "ordinateur",
+        "ordinateurs", "informatique", "appliance", "appliances",
+        "electromenager",
     ],
-    "home-decor": ["home decor", "decor", "furniture", "interior design", "decoration"],
-    "pets": ["pet", "animal feed", "petfood", "veterinary", "animalerie"],
+    "home-decor": [
+        "home decor", "decor", "decoration", "furniture", "meuble",
+        "meubles", "ameublement", "interior design", "luminaire",
+        "luminaires",
+    ],
+    "pets": [
+        "pet", "pets", "animal feed", "petfood", "pet food", "veterinary",
+        "veterinaire", "animalerie", "animaux domestiques",
+        "aliment pour animaux", "aliments pour animaux",
+    ],
     "health-beauty": [
-        "cosmetic", "beauty", "skincare", "health product", "wellness",
-        "parfum", "cosmetique",
+        "cosmetic", "cosmetics", "cosmetique", "cosmetiques", "beauty",
+        "skincare", "health product", "wellness", "parfum", "parfums",
+        "parfumerie", "hygiene",
     ],
-    "sports": ["sport", "fitness", "sportswear", "outdoor equipment"],
-    "jewelry": ["jewelry", "jewellery", "bijou", "watch", "montre"],
-    "gaming-accessories": ["gaming", "video game", "console", "esport"],
+    "sports": [
+        "sport", "sports", "fitness", "sportswear", "outdoor equipment",
+        "equipement sportif", "musculation",
+    ],
+    "jewelry": [
+        "jewelry", "jewellery", "bijou", "bijoux", "bijouterie", "watch",
+        "watches", "montre", "montres", "horlogerie",
+    ],
+    "gaming-accessories": [
+        "gaming", "video game", "video games", "jeu video", "jeux video",
+        "console", "consoles", "esport", "manette", "manettes",
+    ],
     "food": [
-        "food", "beverage", "olive", "agri-food", "dairy", "snack",
-        "grocery", "alimentaire",
+        "food", "foods", "beverage", "beverages", "olive", "olives",
+        "agri-food", "agroalimentaire", "dairy", "laitier", "snack",
+        "snacks", "grocery", "epicerie", "alimentaire", "alimentation",
+        "boisson", "boissons",
     ],
     "cars-accessories": [
         "car accessory", "car accessories", "auto parts", "car care",
-        "vehicle accessory",
+        "vehicle accessory", "vehicle accessories", "piece auto",
+        "pieces auto", "pieces automobiles", "accessoire auto",
+        "accessoires auto", "accessoires automobiles",
     ],
 }
+
+
+def strip_accents(text):
+    """Fold accented characters to their plain-ASCII equivalent (é->e,
+    ê->e, ô->o...) so accented French listings ("vêtements",
+    "électroménager") match unaccented keywords ("vetement",
+    "electromenager") without having to spell out every accented
+    variant by hand."""
+    normalized = unicodedata.normalize("NFKD", text)
+    return "".join(ch for ch in normalized if not unicodedata.combining(ch))
 
 
 def parse_employee_upper(description):
@@ -164,8 +218,10 @@ def classify_maamora_category(name, category, description):
     """Return the matched Maamora vertical slug, or None if nothing
     matches. Searches name + category + description together so a
     supplier is caught whichever field happens to carry the useful
-    signal (B2BMap vs Kerix fill these differently)."""
-    text = " ".join(filter(None, [name, category, description])).lower()
+    signal (B2BMap vs Kerix fill these differently). Accents are
+    stripped before matching so accented French text lines up with the
+    unaccented keywords in MAAMORA_CATEGORY_KEYWORDS."""
+    text = strip_accents(" ".join(filter(None, [name, category, description])).lower())
     for slug, keywords in MAAMORA_CATEGORY_KEYWORDS.items():
         if any(contains_keyword(text, kw) for kw in keywords):
             return slug
